@@ -1,0 +1,24 @@
+#version 430
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly  buffer Positions { vec4 pos[];  };
+layout(std430, binding = 1) writeonly buffer Keys      { uint keys[]; };
+layout(std430, binding = 2) writeonly buffer Values    { uint vals[]; };
+
+uniform mat4 uView;
+uniform uint uCount;
+
+uint floatToSortableUint(float f) {
+    uint u = floatBitsToUint(f);
+    uint mask = uint(-int(u >> 31)) | 0x80000000u;
+    return u ^ mask;
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= uCount) return;
+
+    float depth = (uView * vec4(pos[i].xyz, 1.0)).z;
+    keys[i] = floatToSortableUint(depth);
+    vals[i] = i;
+}

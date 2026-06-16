@@ -1,0 +1,35 @@
+#version 430
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 4) readonly  buffer TileHist { uint tileHist[];     };
+layout(std430, binding = 5) writeonly buffer Offsets  { uint globalOffset[]; };
+
+uniform uint uNumTiles;
+
+shared uint sBinTotal[256];
+shared uint sBinBase[256];
+
+void main() {
+    uint bin = gl_LocalInvocationID.x;
+
+    uint total = 0u;
+    for (uint t = 0u; t < uNumTiles; ++t)
+        total += tileHist[t * 256u + bin];
+    sBinTotal[bin] = total;
+    barrier();
+
+    if (bin == 0u) {
+        uint run = 0u;
+        for (uint b = 0u; b < 256u; ++b) {
+            sBinBase[b] = run;
+            run += sBinTotal[b];
+        }
+    }
+    barrier();
+
+    uint running = sBinBase[bin];
+    for (uint t = 0u; t < uNumTiles; ++t) {
+        globalOffset[t * 256u + bin] = running;
+        running += tileHist[t * 256u + bin];
+    }
+}

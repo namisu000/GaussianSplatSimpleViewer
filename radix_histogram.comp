@@ -1,0 +1,31 @@
+#version 430
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 1) readonly  buffer Keys     { uint keys[];     };
+layout(std430, binding = 4) writeonly buffer TileHist { uint tileHist[]; };
+
+uniform uint uCount;
+uniform uint uShift;
+uniform uint uTileSize;
+
+shared uint sHist[256];
+
+void main() {
+    uint lid  = gl_LocalInvocationID.x;
+    uint tile = gl_WorkGroupID.x;
+
+    sHist[lid] = 0u;
+    barrier();
+
+    uint base = tile * uTileSize;
+    for (uint k = lid; k < uTileSize; k += gl_WorkGroupSize.x) {
+        uint idx = base + k;
+        if (idx < uCount) {
+            uint digit = (keys[idx] >> uShift) & 0xFFu;
+            atomicAdd(sHist[digit], 1u);
+        }
+    }
+    barrier();
+
+    tileHist[tile * 256u + lid] = sHist[lid];
+}
