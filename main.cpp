@@ -82,6 +82,14 @@ vector<int> indices;
 
 GpuRadixSorter g_sorter;
 bool g_useGpuSort = false;
+bool g_sortEnabled = true;
+bool g_cpuSortEveryFrame = false;
+
+typedef int (WINAPI* WglSwapIntervalProc)(int);
+static WglSwapIntervalProc g_setSwapInterval = nullptr;
+bool g_vsync = true;
+
+bool g_showAxisX = true, g_showAxisY = true, g_showAxisZ = true;
 
 float width = 800.0f, height = 800.0f;
 
@@ -119,6 +127,10 @@ int main(int argc, char** argv) {
         return -1;
 
     printf("[keys] 'g' = toggle CPU std::sort <-> GPU radix sort (currently CPU)\n");
+    printf("[keys] 'n' = toggle depth sorting ON/OFF (OFF = freeze order, rotate to see it break)\n");
+    printf("[keys] 'f' = CPU sort: threshold(0.5rad) <-> every frame (CPU mode)\n");
+    printf("[keys] 'v' = toggle VSync on/off (off = uncapped, for fps showcase)\n");
+    printf("[keys] 'x'/'y'/'z' = toggle world axis X(red)/Y(green)/Z(blue) display\n");
     printf("[keys] 'p' = profile GPU sort per-stage timing (GPU mode only)\n");
     fflush(stdout);
 
@@ -149,6 +161,9 @@ int init() {
     glEnable(GL_BLEND);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     glDisable(GL_DEPTH_TEST);
+
+    g_setSwapInterval = (WglSwapIntervalProc)wglGetProcAddress("wglSwapIntervalEXT");
+    if (g_setSwapInterval) g_setSwapInterval(g_vsync ? 1 : 0);
 
     loadPlyGaussianSplats("C:\\GS\\Gaussian Splats\\lilly_boquet.ply");
     /// 
@@ -316,19 +331,25 @@ void drawWorldAxes(float length = 1.0f) {
     glBegin(GL_LINES);
 
     // X�� - ������
-    glColor3f(1, 0, 0);
-    glVertex3f(0, 0, 0);
-    glVertex3f(length, 0, 0);
+    if (g_showAxisX) {
+        glColor3f(1, 0, 0);
+        glVertex3f(0, 0, 0);
+        glVertex3f(length, 0, 0);
+    }
 
     // Y�� - �ʷϻ�
-    glColor3f(0, 1, 0);
-    glVertex3f(0, 0, 0);
-    glVertex3f(0, length, 0);
+    if (g_showAxisY) {
+        glColor3f(0, 1, 0);
+        glVertex3f(0, 0, 0);
+        glVertex3f(0, length, 0);
+    }
 
     // Z�� - �Ķ���       
-    glColor3f(0, 0, 1);
-    glVertex3f(0, 0, 0);
-    glVertex3f(0, 0, length);
+    if (g_showAxisZ) {
+        glColor3f(0, 0, 1);
+        glVertex3f(0, 0, 0);
+        glVertex3f(0, 0, length);
+    }
 
     glEnd();
 }
@@ -340,14 +361,15 @@ void renderScene() {
 
     glBindVertexArray(vao);
 
-    GLsizei drawCount;
+    GLsizei drawCount = 0;
     if (g_useGpuSort) {
-        g_sorter.sort(view);
+        if (g_sortEnabled)
+            g_sorter.sort(view);
         glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, g_sorter.sortedIndexBuffer());
         drawCount = (GLsizei)g_sorter.count();
     }
     else {
-        if (abs(g_yaw - g_prev_yaw) > 0.5f || abs(g_pitch - g_prev_pitch) > 0.5f) {
+        if (g_sortEnabled && (g_cpuSortEveryFrame || abs(g_yaw - g_prev_yaw) > 0.5f || abs(g_pitch - g_prev_pitch) > 0.5f)) {
             sortGaussians();
             g_prev_yaw = g_yaw;
             g_prev_pitch = g_pitch;
@@ -424,7 +446,11 @@ void display() {
 // -- Callbacks --------------------------------------------------------------
 
 void reshape(int w, int h) {
+    if (h == 0) h = 1;
+    width = (float)w;
+    height = (float)h;
     glViewport(0, 0, w, h);
+    glutPostRedisplay();
 }
 
 
@@ -530,6 +556,57 @@ void keyboard(unsigned char key, int x, int y) {
         glutPostRedisplay();
     }
 
+    if (key == 'n' || key == 'N')
+    {
+        g_sortEnabled = !g_sortEnabled;
+        printf("[sort] depth sorting %s\n", g_sortEnabled ? "ON" : "OFF (frozen, rotate to see artifacts)");
+        if (g_sortEnabled) g_prev_yaw = g_yaw + 100.0f;
+        fflush(stdout);
+        glutPostRedisplay();
+    }
+
+    if (key == 'f' || key == 'F')
+    {
+        g_cpuSortEveryFrame = !g_cpuSortEveryFrame;
+        printf("[sort] CPU sort mode: %s\n", g_cpuSortEveryFrame ? "EVERY frame" : "threshold (0.5 rad)");
+        g_prev_yaw = g_yaw + 100.0f;
+        fflush(stdout);
+        glutPostRedisplay();
+    }
+
+    if (key == 'v' || key == 'V')
+    {
+        g_vsync = !g_vsync;
+        if (g_setSwapInterval) g_setSwapInterval(g_vsync ? 1 : 0);
+        printf("[vsync] %s\n", g_vsync ? "ON (capped to refresh)" : "OFF (uncapped)");
+        fflush(stdout);
+        glutPostRedisplay();
+    }
+
+    if (key == 'x' || key == 'X')
+    {
+        g_showAxisX = !g_showAxisX;
+        printf("[axes] X (red) %s\n", g_showAxisX ? "ON" : "OFF");
+        fflush(stdout);
+        glutPostRedisplay();
+    }
+
+    if (key == 'y' || key == 'Y')
+    {
+        g_showAxisY = !g_showAxisY;
+        printf("[axes] Y (green) %s\n", g_showAxisY ? "ON" : "OFF");
+        fflush(stdout);
+        glutPostRedisplay();
+    }
+
+    if (key == 'z' || key == 'Z')
+    {
+        g_showAxisZ = !g_showAxisZ;
+        printf("[axes] Z (blue) %s\n", g_showAxisZ ? "ON" : "OFF");
+        fflush(stdout);
+        glutPostRedisplay();
+    }
+
     if (key == 'a' || key == 'A')
     {
         for (Gaussian& g : gaussians) {
@@ -562,9 +639,17 @@ void keyboard(unsigned char key, int x, int y) {
 }
 
 void idle() {
+    using clock = std::chrono::high_resolution_clock;
+    static auto last = clock::now();
+    auto now = clock::now();
+    float dt = (float)std::chrono::duration<double>(now - last).count();
+    last = now;
+    if (dt > 0.1f) dt = 0.1f;
+
     if (bPlay)
     {
-        g_yaw += 0.05f;
+        const float autoRotateSpeed = 1.5f; // radians/sec, frame-rate independent
+        g_yaw += autoRotateSpeed * dt;
         updateCameraPosition();
     }
     else
