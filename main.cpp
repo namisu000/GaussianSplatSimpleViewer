@@ -16,6 +16,8 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 
 #include <tinyply.h>
 
@@ -25,6 +27,7 @@
 
 #include "Gaussian.h"
 #include "GpuRadixSorter.h"
+#include "PortfolioCapture.h"
 
 using namespace glm;
 using namespace std;
@@ -85,6 +88,17 @@ bool g_useGpuSort = false;
 
 float width = 800.0f, height = 800.0f;
 
+// Portfolio demo capture (--capture): one camera orbit, recorded in real time.
+const char* g_capturePath = nullptr;
+float g_captureSec = 12.0f;      // orbit period = recording length
+float g_captureWarmup = 2.0f;    // seconds to run before the recorder starts
+float g_capturePreroll = 5.0f;   // recorded then dropped: hides the recorder start-up hitch
+float g_captureScaleMin = 1.0f;  // splat scale at the start of the clip
+float g_captureScaleMax = 3.0f;  // splat scale once the splats have grown
+const int CAPTURE_W = 1920, CAPTURE_H = 1080;
+ScreenRecorder g_recorder;
+FrameTimeHud g_hud;
+
 // -- Function Declarations --------------------------------------------------
 
 int init();
@@ -107,13 +121,37 @@ void idle();
 // -- Initialization ---------------------------------------------------------
 
 int main(int argc, char** argv) {
+    // Capture mode: --capture out.mp4 --sort cpu|gpu [--seconds 12] [--radius 5] [--pitch 0]
+    //               [--scale-min 1.0] [--scale-max 3.0]
+    for (int i = 1; i + 1 < argc; ++i) {
+        if (strcmp(argv[i], "--capture") == 0) g_capturePath = argv[++i];
+        else if (strcmp(argv[i], "--sort") == 0) g_useGpuSort = strcmp(argv[++i], "gpu") == 0;
+        else if (strcmp(argv[i], "--seconds") == 0) g_captureSec = (float)atof(argv[++i]);
+        else if (strcmp(argv[i], "--radius") == 0) g_radius = (float)atof(argv[++i]);
+        else if (strcmp(argv[i], "--pitch") == 0) g_pitch = (float)atof(argv[++i]);
+        else if (strcmp(argv[i], "--scale-min") == 0) g_captureScaleMin = (float)atof(argv[++i]);
+        else if (strcmp(argv[i], "--scale-max") == 0) g_captureScaleMax = (float)atof(argv[++i]);
+    }
+    if (g_capturePath) {
+        captureEnableDpiAwareness();
+        width = (float)CAPTURE_W;
+        height = (float)CAPTURE_H;
+    }
+
     glutInit(&argc, argv);
-    glutInitDisplayMode(GLUT_RGBA);
+    // Capture uses double buffering so the recorder never sees a half-drawn frame.
+    glutInitDisplayMode(g_capturePath ? (GLUT_RGBA | GLUT_DOUBLE) : GLUT_RGBA);
     glutInitContextVersion(4, 3);
     glutInitContextProfile(GLUT_COMPATIBILITY_PROFILE);
     glutInitWindowPosition(200, 200);
-    glutInitWindowSize(800, 800);
+    glutInitWindowSize((int)width, (int)height);
     glutCreateWindow("Gaussian Splatting");
+
+    if (g_capturePath) {
+        captureMakeBorderlessTopmost(0, 0, CAPTURE_W, CAPTURE_H);
+        glutSetCursor(GLUT_CURSOR_NONE);
+        captureEnableVsync();
+    }
 
     if (init())
         return -1;
@@ -305,7 +343,7 @@ void sortGaussians() {
 
 void drawWorldAxes(float length = 1.0f) {
     mat4 view = lookAt(cameraPos, cameraTarget, up);
-    mat4 proj = perspective(radians(45.0f), 800.0f / 800.0f, 0.1f, 100.0f);
+    mat4 proj = perspective(radians(45.0f), width / height, 0.1f, 100.0f);
 
     glUseProgram(0);
     glMatrixMode(GL_PROJECTION);
@@ -366,7 +404,10 @@ void renderScene() {
     glDrawElements(GL_POINTS, drawCount, GL_UNSIGNED_INT, nullptr);
     glBindVertexArray(0);
 
-    drawWorldAxes(1.0f);
+    if (g_capturePath)
+        g_hud.draw((int)width, (int)height);
+    else
+        drawWorldAxes(1.0f);
 
     glutSwapBuffers();
 }
@@ -382,6 +423,9 @@ void display() {
 
     g_uploadCalls = 0;
     g_uploadBytes = 0;
+
+    if (g_capturePath)
+        g_hud.tick();
 
     const auto t0 = clock::now();
 
@@ -425,6 +469,8 @@ void display() {
 
 void reshape(int w, int h) {
     glViewport(0, 0, w, h);
+    width = (float)w;
+    height = (float)(h > 0 ? h : 1);
 }
 
 
@@ -561,7 +607,52 @@ void keyboard(unsigned char key, int x, int y) {
     }
 }
 
+static float smoothstep01(float x) {
+    x = x < 0 ? 0 : (x > 1 ? 1 : x);
+    return x * x * (3 - 2 * x);
+}
+
+// Splat scale over the clip (seconds since the first kept frame): small
+// splats quickly grow to full size to show the scene is made of Gaussians,
+// then stay at full size.
+static float captureSplatScale(float tClip) {
+    float k = smoothstep01((tClip - 1.3f) / 0.6f);
+    return g_captureScaleMin + (g_captureScaleMax - g_captureScaleMin) * k;
+}
+
+// Capture mode: the camera orbits at a constant speed in wall-clock time, so a
+// stalled frame shows up as a visible jump. Recording starts after a warm-up
+// and lasts exactly one orbit, so the clip loops seamlessly.
+void captureIdle() {
+    using clock = std::chrono::steady_clock;
+    static clock::time_point start = clock::now();
+    static bool recording = false;
+
+    float t = std::chrono::duration<float>(clock::now() - start).count();
+    g_yaw = 6.2831853f * t / g_captureSec;
+
+    // The splat animation is timed from the first frame kept in the clip.
+    scaleFactor = captureSplatScale(t - (g_captureWarmup + g_capturePreroll));
+
+    updateCameraPosition();
+
+    if (!recording && t >= g_captureWarmup) {
+        // Record half a second past the orbit; the tail is trimmed when encoding.
+        if (!g_recorder.start(g_capturePath, 0, 0, CAPTURE_W, CAPTURE_H, 60, g_capturePreroll, g_captureSec + 0.5f))
+            exit(1);
+        recording = true;
+    }
+    if (recording && g_recorder.finished())
+        exit(0);
+}
+
 void idle() {
+    if (g_capturePath)
+    {
+        captureIdle();
+        return;
+    }
+
     if (bPlay)
     {
         g_yaw += 0.05f;
